@@ -1,0 +1,158 @@
+{
+  "name": "Cheap Flights Notifier — Krasnoyarsk (Supabase)",
+  "nodes": [
+    {
+      "parameters": {
+        "triggerTimes": {
+          "item": [
+            {
+              "hour": "*",
+              "minute": "*/30",
+              "dayOfWeek": "*",
+              "dayOfMonth": "*",
+              "month": "*"
+            }
+          ]
+        }
+      },
+      "name": "Cron Trigger",
+      "type": "n8n-nodes-base.cron",
+      "typeVersion": 1,
+      "position": [
+        250,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "requestMethod": "GET",
+        "url": "https://api.travelpayouts.com/v2/prices/latest?currency=RUB&origin=KJA&limit=100&token={{$env.AVIASALES_TOKEN}}",
+        "jsonParameters": true,
+        "options": {}
+      },
+      "name": "Aviasales (Travelpayouts)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 1,
+      "position": [
+        500,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "functionCode": "// Normalizer: input from Aviasales, output array of normalized deals\nconst items = $input.all();\nlet out = [];\nfor (let it of items) {\n  let data = it.json.data || it.json;\n  if (Array.isArray(data)) {\n    data.forEach(d => {\n      const origin = d.origin || d.from || d.city_from || 'KJA';\n      const dest = d.destination || d.to || d.city_to;\n      const depart = d.depart_date || d.depart;\n      const ret = d.return_date || d.return;\n      const price = d.price ? parseInt(d.price) : null;\n      const airline = d.airline || d.carrier || d.agency;\n      const link = d.link || d.url;\n      if (!dest || !price) return;\n      const crypto = require('crypto');\n      const hash = crypto.createHash('sha256').update(origin + '|' + dest + '|' + (depart||'') + '|' + price).digest('hex');\n      out.push({ json: { source: 'aviasales', origin, destination: dest, depart_date: depart, return_date: ret, price, currency: 'RUB', airline, link, hash } });\n    });\n  }\n}\nreturn out;"
+      },
+      "name": "Normalizer",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 1,
+      "position": [
+        750,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Insert current prices\nINSERT INTO flight_price_history (source, origin, destination, depart_date, return_date, price, currency, airline, link, hash)\nVALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)\nRETURNING id;",
+        "values": [
+          "={{$json[\"source\"]}}",
+          "={{$json[\"origin\"]}}",
+          "={{$json[\"destination\"]}}",
+          "={{$json[\"depart_date\"]}}",
+          "={{$json[\"return_date\"]}}",
+          "={{$json[\"price\"]}}",
+          "={{$json[\"currency\"]}}",
+          "={{$json[\"airline\"]}}",
+          "={{$json[\"link\"]}}"
+        ]
+      },
+      "name": "Insert to Supabase (Postgres)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 1,
+      "position": [
+        1050,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY price) AS median_price\nFROM flight_price_history\nWHERE origin = $1 AND destination = $2 AND created_at >= now() - interval '30 days';",
+        "values": [
+          "={{$json[\"origin\"]}}",
+          "={{$json[\"destination\"]}}"
+        ]
+      },
+      "name": "Get Median 30d",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 1,
+      "position": [
+        1250,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "functionCode": "// Decide: post if current_price <= median*0.7 and reasonable bounds\nconst current = $json.price;\nconst median = $input.item.json.median_price || null;\nif (!median) {\n  return [{json:{should_post:false, reason:'no_median'}}];\n}\nconst threshold = median * (parseFloat($env.POST_THRESHOLD || '0.7'));\nif (current <= threshold && current >= 1000 && current <= 200000) {\n  const drop = Math.round((1 - (current/median))*100);\n  const postText = `🔥 Выгодно! Красноярск → ${$json.destination} — ${current} ₽ туда-обратно\\n📅 ${$json.depart_date || '-'} | ${$json.airline || '-'}\\n⚡ На ${drop}% ниже средней!\\n👉 ${$json.link}`;\n  return [{json:{should_post:true, post_text:postText, drop, origin:$json.origin, destination:$json.destination, price:current, link:$json.link}}];\n}\nreturn [{json:{should_post:false, reason:'not_low_enough'}}];"
+      },
+      "name": "Decide & Build Post",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 1,
+      "position": [
+        1450,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{$json[\"should_post\"]}}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "IF: should_post?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1650,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "sendMessage",
+        "chatId": "=@replace_with_channel_id",
+        "text": "={{$json.post_text}}",
+        "options": {}
+      },
+      "name": "Telegram Send",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [
+        1850,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE flight_price_history SET created_at = now() WHERE id = $1;",
+        "values": [
+          "={{$json[\"id\"]}}"
+        ]
+      },
+      "name": "Finalize Log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 1,
+      "position": [
+        2050,
+        300
+      ]
+    }
+  ],
+  "connections": {}
+}
